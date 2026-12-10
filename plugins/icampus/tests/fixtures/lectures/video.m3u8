@@ -1,0 +1,9 @@
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:5
+#EXT-X-MEDIA-SEQUENCE:0
+#EXTINF:5.0,
+part0.ts?signature=fixture-secret
+#EXTINF:4.0,
+part1.ts?signature=fixture-secret
+#EXT-X-ENDLIST
