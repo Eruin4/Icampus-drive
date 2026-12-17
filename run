@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Run iCampus with the current Hermes installation and its own browser dependencies."""
+import os
+from pathlib import Path
+import runpy
+import shlex
+import site
+import sys
+
+
+ROOT = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+
+
+def hermes_source_root(launcher):
+    resolved = launcher.resolve(strict=True)
+    if resolved.parts[-3:] != (".hermes", "bin", "hermes"):
+        # Hermes also publishes a shell wrapper around its source launcher.
+        try:
+            header, command = resolved.read_text(encoding="utf-8").splitlines()
+            wrapper = shlex.split(command)
+        except (OSError, ValueError):
+            wrapper = []
+            header = ""
+        if header == "#!/bin/sh" and len(wrapper) == 3 and wrapper[::2] == ["exec", "$@"]:
+            target = Path(wrapper[1])
+            if target.is_absolute():
+                resolved = target.resolve()
+
+    if resolved.parts[-3:] == (".hermes", "bin", "hermes") and resolved.is_file():
+        root = resolved.parents[2]
+        if (root / "hermes_cli" / "_launchers.py").is_file():
+            return root
+    raise SystemExit(f"Cannot find the Hermes source installation for {launcher}.")
+
+
+def run_in_hermes():
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    packages = ROOT / ".venv" / "lib" / version / "site-packages"
+    if not packages.is_dir():
+        raise SystemExit(f"Install the iCampus Python dependencies under {ROOT / '.venv'}.")
+    site.addsitedir(str(packages))
+
+    import plugins
+
+    plugins.__path__.append(str(ROOT / "plugins"))
+
+    arguments = sys.argv[1:]
+    if arguments[0] == "-m":
+        sys.argv = arguments[1:]
+        runpy.run_module(sys.argv[0], run_name="__main__", alter_sys=True)
+    else:
+        sys.argv = arguments
+        runpy.run_path(sys.argv[0], run_name="__main__")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help") or args == ["-m"]:
+        raise SystemExit("Usage: run -m MODULE [ARG ...] or run SCRIPT [ARG ...]")
+    hermes_root = hermes_source_root(Path.home() / ".local" / "bin" / "hermes")
+    sys.path.insert(0, str(hermes_root))
+
+    from hermes_cli._launchers import runtime_command
+
+    code = f"runpy.run_path({str(ROOT / 'run')!r})['run_in_hermes']()"
+    command = runtime_command(hermes_root, args, code=code)
+    command.insert(1, "-B")
+    os.execv(command[0], command)
+
+
+if __name__ == "__main__":
+    main()
