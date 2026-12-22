@@ -1,5 +1,6 @@
 """Read-only iCampus daily collection. Credentials never enter summarizer input."""
 from __future__ import annotations
+import logging
 import argparse, contextlib, fcntl, hashlib, html, json, os, re, signal, subprocess, sys, time
 from datetime import datetime
 from html.parser import HTMLParser
@@ -20,8 +21,11 @@ def now(): return datetime.now(TZ).isoformat()
 
 def safe_url(value):
     if not isinstance(value,str): return ''
-    u = urlsplit(value)
-    return urlunsplit((u.scheme, u.netloc, u.path, urlencode([(k,v) for k,v in parse_qsl(u.query) if not SECRET.search(k)]), ''))
+    try: u = urlsplit(value)
+    except ValueError: logging.getLogger(__name__).warning('Could not parse the collected URL; omitting it from sanitized output.'); return ''
+    query = [(k,v) for k,v in parse_qsl(u.query)
+             if not SECRET.search(k) and not re.search(r'credential|api.?key|^key$|^auth$', k, re.I)]
+    return urlunsplit((u.scheme, u.netloc.rsplit('@',1)[-1], u.path, urlencode(query), ''))
 
 def clean(value):
     if isinstance(value, dict): return {k:clean(v) for k,v in value.items() if not SECRET.search(k)}
@@ -105,12 +109,13 @@ def current_courses(courses, at=None):
     return [c for k,c in candidates if k==latest]
 
 @contextlib.contextmanager
-def authenticated(root, credentials, fresh=False):
+def authenticated(root, credentials, fresh=False, *, block_service_workers=False):
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         browser=p.chromium.launch(headless=True)
         state=root/'session.json'
-        context=browser.new_context(storage_state=str(state) if state.exists() and not fresh else None)
+        context=browser.new_context(storage_state=str(state) if state.exists() and not fresh else None,
+                                    service_workers='block' if block_service_workers else 'allow')
         page=context.new_page();page.set_default_timeout(30000)
         page.goto(BASE+'/',wait_until='domcontentloaded',timeout=45000)
         if not page.locator('#global_nav_dashboard_link').count():
@@ -139,7 +144,7 @@ def module_data(page,cid):
         if path in (prefix+'modules',prefix+'lessons') and response.status==200:
             try:
                 captured[path.rsplit('/',1)[1]]=response.json()
-            except Exception:pass
+            except Exception:logging.getLogger(__name__).warning('Could not decode a LearningX course response; leaving it uncaptured.')
     page.on('response',capture)
     try:
         page.goto(f'{BASE}/courses/{cid}',wait_until='networkidle',timeout=45000)
