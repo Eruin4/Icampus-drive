@@ -1,6 +1,7 @@
 """Canvas file inventory and bounded, authenticated downloads."""
 from __future__ import annotations
 import hashlib
+import json
 import logging
 import os
 import re
@@ -28,8 +29,8 @@ def iter_new_files(collected, state) -> tuple[list[dict], list[dict]]:
     names = {str(c['id']): str(c.get('name') or c['id'])
              for c in (courses if isinstance(courses, list) else [])
              if isinstance(c, dict) and 'id' in c}
-    seen = set(state.get('seen', {}))
-    seen.update(file_key(x) for x in state.get('uploaded', {}).values())
+    uploaded = {file_key(x): x for x in state.get('uploaded', {}).values()}
+    seen = set()
     result, skipped = [], []
 
     def skip(key, reason):
@@ -55,7 +56,7 @@ def iter_new_files(collected, state) -> tuple[list[dict], list[dict]]:
                 skip(f'item:{index}', 'LearningX 파일 메타데이터 형식 오류')
                 continue
             module_item_id = str(item.get('id', '')).rsplit(':', 1)[-1]
-            if not module_item_id.isdecimal():
+            if not re.fullmatch(r'[0-9]{1,20}', module_item_id):
                 skip(f'item:{index}', 'LearningX 자료 식별자 형식 오류')
                 continue
             source = 'learningx'
@@ -73,8 +74,8 @@ def iter_new_files(collected, state) -> tuple[list[dict], list[dict]]:
                 match = re.search(r'/files/(\d+)(?:/|$)', urlsplit(item.get('url') or '').path)
                 fid = match[1] if match else str(item.get('id', '')).rsplit(':', 1)[-1]
             key = f'{cid or "?"}:{fid or "?"}'
-            valid_fid = bool(re.fullmatch(r'learningx-\d+', str(fid))) if source == 'learningx' else str(fid).isdecimal()
-            if not cid.isdecimal() or not valid_fid:
+            valid_fid = bool(re.fullmatch(r'learningx-[0-9]{1,20}', str(fid))) if source == 'learningx' else bool(re.fullmatch(r'[0-9]{1,20}', str(fid)))
+            if not re.fullmatch(r'[0-9]{1,20}', cid) or not valid_fid:
                 skip(key, 'Canvas 파일 식별자 형식 오류')
                 continue
             row = {'course_id': cid, 'course_name': names.get(cid, str(item.get('course_name') or cid)),
@@ -89,9 +90,18 @@ def iter_new_files(collected, state) -> tuple[list[dict], list[dict]]:
         row['source'] = source
         if source == 'learningx':
             row['module_item_id'] = module_item_id
+            content_id = content.get('content_id')
+            if isinstance(content_id, str) and content_id:
+                row['learningx_content_id'] = content_id
+        # File IDs survive LMS edits. A success suppresses only the revision
+        # that was actually uploaded, never all future versions of that ID.
+        row['revision'] = hashlib.sha256(json.dumps(
+            [item.get('updated_at'), row['filename'], row['size_hint']],
+            ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
         if file_key(row) not in seen:
-            result.append(row)
             seen.add(file_key(row))
+            if uploaded.get(file_key(row), {}).get('revision') != row['revision']:
+                result.append(row)
     return result, skipped
 
 
@@ -101,8 +111,9 @@ def safe_filename(value):
     if not name:
         name = 'lecture'
     # Bound UTF-8 bytes for readable download and deterministic upload names.
-    suffix = Path(name).suffix[:12]
+    suffix = Path(name).suffix
     stem = name[:-len(suffix)] if suffix else name
+    suffix = suffix[:12]
     while len((stem + suffix).encode('utf-8')) > 150:
         stem = stem[:-1]
     return stem + suffix
@@ -125,7 +136,7 @@ def _learningx_download_url(meta, auth):
         raise CollectionError('LearningX 브라우저 인증 필요')
     context, page, session = auth[:3]
     cid, mid = str(meta['course_id']), str(meta['module_item_id'])
-    if not cid.isdecimal() or not mid.isdecimal():
+    if not re.fullmatch(r'[0-9]{1,20}', cid) or not re.fullmatch(r'[0-9]{1,20}', mid):
         raise CollectionError('LearningX 자료 식별자 형식 오류')
     deadline = min(meta.get('_deadline', time.monotonic() + 90), time.monotonic() + 90)
     targets = []
@@ -162,6 +173,7 @@ def _learningx_download_url(meta, auth):
         page.goto(f'{BASE}/courses/{cid}/modules/items/{mid}',
                   wait_until='domcontentloaded', timeout=int(min(45, remaining) * 1000))
         clicked_frames = set()
+        metadata_frames = set()
         while not targets and time.monotonic() < deadline:
             # LearningX Office/archive files do not auto-load like PDFs. Their
             # viewer exposes a clickable filename inside its iframe.
@@ -175,6 +187,54 @@ def _learningx_download_url(meta, auth):
                     if remaining <= 0:
                         break
                     control.first.click(timeout=int(min(5, remaining) * 1000))
+                    if targets:
+                        break
+                elif (meta.get('learningx_content_id') and frame not in metadata_frames
+                      and urlsplit(frame.url).hostname == 'canvas.skku.edu'
+                      and '/learningx/' in urlsplit(frame.url).path):
+                    container = frame.locator('.xnbc-file-container')
+                    if not container.count() or not container.first.is_visible():
+                        continue
+                    metadata_frames.add(frame)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    # The filename may be absent while the container still has
+                    # a valid Commons resource. Discover its signed URL using
+                    # the viewer's authenticated GET, without its progress POST.
+                    info = frame.evaluate('''async ({contentId, timeout}) => {
+                        const token = document.cookie.match('(^|;) ?xn_api_token=([^;]*)(;|$)');
+                        const controller = new AbortController();
+                        const timer = setTimeout(() => controller.abort(), timeout);
+                        try {
+                            const response = await fetch('/learningx/api/v1/commons/contents?content_id='
+                                + encodeURIComponent(contentId), {signal: controller.signal,
+                                headers: {Authorization: 'Bearer ' + (token ? token[2] : '')}});
+                            if (!response.ok) return {status: response.status};
+                            const data = await response.json();
+                            return {status: response.status, url: (data.result || {}).download_url || null};
+                        } finally { clearTimeout(timer); }
+                    }''', {'contentId': meta['learningx_content_id'], 'timeout': int(min(10, remaining) * 1000)})
+                    if info.get('status') != 200:
+                        raise CollectionError('LearningX 파일 메타데이터 HTTP ' + str(info.get('status')))
+                    target = info.get('url')
+                    if not target:
+                        continue
+                    target = _download_url(target)
+                    if urlsplit(target).hostname not in ('lcms.skku.edu', 'canvas.skku.edu'):
+                        raise CollectionError('LearningX 파일 다운로드 호스트 미확인')
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    with page.expect_download(timeout=int(min(30, remaining) * 1000)) as pending:
+                        try:
+                            page.goto(target, referer=frame.url, wait_until='domcontentloaded',
+                                      timeout=int(min(30, remaining) * 1000))
+                        except Exception:
+                            # A successful browser download aborts navigation.
+                            # expect_download still requires an actual event.
+                            pass
+                    download_file(pending.value)
                     if targets:
                         break
             page.wait_for_timeout(250)
@@ -234,10 +294,10 @@ def download(meta, auth, dest_dir) -> Path:
     session = auth[2] if isinstance(auth, tuple) else auth
     deadline = meta.get('_deadline', time.monotonic() + 120)
     cid, fid = str(meta['course_id']), str(meta['file_id'])
-    if not cid.isdecimal():
+    if not re.fullmatch(r'[0-9]{1,20}', cid):
         raise CollectionError('Canvas 과목 식별자 형식 오류')
     if meta.get('source') == 'learningx':
-        if not re.fullmatch(r'learningx-\d+', fid):
+        if not re.fullmatch(r'learningx-[0-9]{1,20}', fid):
             raise CollectionError('LearningX 자료 식별자 형식 오류')
         info = {}
         target = _learningx_download_url(meta, auth)
@@ -245,13 +305,14 @@ def download(meta, auth, dest_dir) -> Path:
         if event is not None:
             return _save_browser_download(event, meta, dest_dir, deadline)
     else:
-        if not fid.isdecimal():
+        if not re.fullmatch(r'[0-9]{1,20}', fid):
             raise CollectionError('Canvas 파일 식별자 형식 오류')
         try:
             info, _ = Client(session, deadline).get(f'/api/v1/courses/{cid}/files/{fid}')
             if not isinstance(info, dict):
                 raise CollectionError('Canvas 파일 메타데이터 형식 오류')
         except CollectionError:
+            LOG.warning('Could not read Canvas file metadata; trying the existing download route.')
             info = {}
         target = info.get('url') or f'{BASE}/courses/{cid}/files/{fid}/download'
     if info.get('locked_for_user'):
