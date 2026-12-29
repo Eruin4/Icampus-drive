@@ -18,6 +18,7 @@ from plugins.icampus.icampus import PROJECT, TZ, CollectionError, authenticated,
 from plugins.icampus.nb_files import download, file_key, iter_new_files, safe_filename
 from plugins.icampus.nb_drive import DriveError, course_destination, course_labels, move_file, require_rclone, upload_file
 from plugins.icampus.nb_notices import plan_notices, write_notices
+from plugins.icampus.runtime import LAUNCHER, ROOT
 
 LOG = logging.getLogger(__name__)
 
@@ -47,8 +48,8 @@ def read_collection(root, existing, deadline):
         remaining = int(deadline - time.monotonic())
         if remaining < 1:
             raise BudgetExpired()
-        result = subprocess.run([sys.executable, '-m', 'plugins.icampus.icampus', '--budget', str(min(900, remaining))],
-                                cwd=Path(__file__).resolve().parents[2], capture_output=True,
+        result = subprocess.run([str(LAUNCHER), '-m', 'plugins.icampus.icampus', '--budget', str(min(900, remaining))],
+                                cwd=ROOT, capture_output=True,
                                 text=True, timeout=max(1, remaining))
         if result.returncode:
             raise RuntimeError('오늘 iCampus 수집 실패')
@@ -58,6 +59,7 @@ def read_collection(root, existing, deadline):
     try:
         today = datetime.fromisoformat(data['checked_at']).astimezone(TZ).date() == datetime.now(TZ).date()
     except (KeyError, TypeError, ValueError):
+        LOG.warning('Could not parse the collection date; using the existing date fallback.')
         today = False
     if not today or data.get('status') != 'collected':
         raise RuntimeError('오늘 정상 수집 결과 없음: 먼저 iCampus 수집을 실행하세요.')
@@ -81,9 +83,16 @@ def read_state(root):
         raise RuntimeError('Google Drive 상태 형식 오류: 기존 파일 확인 필요')
     if not isinstance(seen, dict):
         raise RuntimeError('Google Drive 처리 이력 형식 오류')
-    for digest, row in state['uploaded'].items():
-        if not isinstance(digest, str) or len(digest) != 64 or not isinstance(row, dict) or not {'course_id', 'file_id'} <= row.keys():
+    uploaded = {}
+    for key, row in state['uploaded'].items():
+        if not isinstance(key, str) or not isinstance(row, dict) or not {'course_id', 'file_id'} <= row.keys():
             raise RuntimeError('Google Drive 업로드 상태 형식 오류')
+        if key != file_key(row) and (len(key) != 64 or any(c not in '0123456789abcdef' for c in key)):
+            raise RuntimeError('Google Drive 업로드 상태 형식 오류')
+        # Migrate digest-keyed state; identical content in different courses
+        # must retain independent checkpoints. Legacy rows recheck once.
+        uploaded[file_key(row)] = row
+    state['uploaded'] = uploaded
     # The collector selects current-semester courses. Remove an old allowlist
     # so existing checkpoints and future runs include every collected course.
     state.pop('course_scope', None)
@@ -125,8 +134,9 @@ def _upload_material(row, upload_folder, root, state, seen, summary, deadline):
     course = state['courses'].setdefault(cid, {'name': row['course_name']})
     course['drive_folder_name'] = row['drive_folder_name']
     course['drive_destination'] = course_destination(cid, row['drive_folder_name'])
-    state['uploaded'][row['sha256']] = {
+    state['uploaded'][file_key(row)] = {
         'course_id': cid, 'file_id': row['file_id'], 'filename': row['filename'],
+        'sha256': row['sha256'], 'revision': row['revision'],
         'drive_path': destination, 'uploaded_at': now()}
     # Checkpoint each success; rejected files from older runs remain eligible.
     write(root / 'drive.json', clean(state))
@@ -141,12 +151,24 @@ def _upload_notice(export, upload_folder, root, state, summary, deadline):
     course_folder.mkdir(mode=0o700, exist_ok=True)
     path = write_notices(export, course_folder)
     key = f'{cid}:{export["notice_id"]}'
+    if export['kind'] == 'assignment':
+        key = f'{cid}:assignment:{export["notice_id"]}'
     target = export['drive_destination'] + path.name
     previous = state['notice_uploads'].get(key)
+    if previous and previous.get('pending_move'):
+        # Finish the recorded move even if the LMS title changed again.
+        pending = previous['pending_move']
+        move_file(previous['drive_path'], pending, deadline=deadline)
+        previous['drive_path'] = pending
+        previous.pop('pending_move')
+        write(root / 'drive.json', clean(state))
     if previous and previous['drive_path'] != target:
+        previous['pending_move'] = target
+        write(root / 'drive.json', clean(state))
         move_file(previous['drive_path'], target, deadline=deadline)
         # Checkpoint the rename before copying so a failed copy retries in place.
         previous['drive_path'] = target
+        previous.pop('pending_move')
         write(root / 'drive.json', clean(state))
     destination = upload_file(cid, path, course_folder, deadline=deadline,
                               course_name=export['course_name'])
@@ -162,17 +184,19 @@ def _upload_notice(export, upload_folder, root, state, summary, deadline):
 def sync(args, root, deadline):
     state, seen = read_state(root)
     data = read_collection(root, args.existing or args.dry_run, deadline)
-    # Earlier runs marked policy rejections as seen. Only upload successes may
-    # suppress files now that every available course file goes directly to Drive.
-    uploaded_seen = {key: row for key, row in seen.items()
-                     if isinstance(row, dict) and row.get('reason') == '업로드 완료'}
-    files, skipped = iter_new_files(data, {**state, 'seen': uploaded_seen})
+    # Only revision-aware upload checkpoints suppress files. Legacy seen
+    # entries contain neither a trustworthy revision nor a per-file result.
+    files, skipped = iter_new_files(data, state)
     labels = course_labels(data['courses'], state['courses'])
     for row in files:
         row['drive_folder_name'] = labels.get(row['course_id'], row['course_name'])
     notices = plan_notices(data, labels)
     out_of_scope = 0
     inventory_failures = [{'stage': 'inventory', **item} for item in skipped]
+    lecture_plan = None
+    if getattr(args, 'lectures', False) and args.dry_run:
+        from plugins.icampus.nb_lectures import run_collection
+        lecture_plan = run_collection(data, root, dry_run=True, limit=args.lecture_limit)
     if args.dry_run:
         for row in files:
             row['drive_destination'] = course_destination(row['course_id'], row['drive_folder_name'])
@@ -180,12 +204,22 @@ def sync(args, root, deadline):
                                 'candidates': files,
                                 'notice_files': notices,
                                 'skipped_items': len(skipped), 'out_of_scope': out_of_scope, 'failures': inventory_failures,
-                                'pending_steps': ['iCampus 자료 다운로드', 'Google Drive 업로드']}),
+                                'pending_steps': ['iCampus 자료 다운로드', 'Google Drive 업로드'],
+                                **({'lectures': lecture_plan} if lecture_plan is not None else {})}),
                          ensure_ascii=False, indent=2))
         return 0
     summary = {'new_files': len(files), 'downloaded': 0,
                'uploaded': 0, 'notice_files': len(notices), 'notices_uploaded': 0,
                'skipped_items': len(skipped), 'out_of_scope': out_of_scope, 'failures': inventory_failures}
+    # Reserve planned labels before remote writes, including courses whose
+    # first upload fails. Later inventories must reuse the same destination.
+    for cid, label in labels.items():
+        course = state['courses'].setdefault(cid, {'name': label})
+        course['drive_folder_name'] = label
+        course['drive_destination'] = course_destination(cid, label)
+    state['last_status'] = 'running'
+    state['last_attempt'] = now()
+    write(root / 'drive.json', clean(state))
     work_started = not files
     try:
         with tempfile.TemporaryDirectory(prefix='nb-download-', dir=root) as folder:
@@ -225,14 +259,33 @@ def sync(args, root, deadline):
                         _upload_notice(export, upload_folder, root, state, summary, deadline)
                     except Exception as exc:
                         failure(summary, 'notice_upload', exc, {'course_id': export['course_id'],
-                                                              'file_id': 'notice-' + export['notice_id']})
+                                                              'file_id': ('assignment-' if export['kind'] == 'assignment' else 'notice-') + export['notice_id']})
+            if getattr(args, 'lectures', False):
+                try:
+                    from plugins.icampus.nb_lectures import run_collection
+                    result = run_collection(data, root, limit=args.lecture_limit, deadline=deadline, labels=labels)
+                    summary['lectures'] = result
+                    summary['failures'].extend({'stage': 'lecture', **row} for row in result['failures'])
+                except Exception as exc:
+                    failure(summary, 'lectures', exc)
     except BudgetExpired:
         failure(summary, 'budget', DriveError('전체 실행 시간 제한 초과'))
+    except (KeyboardInterrupt, SystemExit):
+        failure(summary, 'interrupted', DriveError('Google Drive sync interrupted'))
+        raise
+    except Exception as exc:
+        failure(summary, 'sync', exc)
     finally:
-        state['last_sync'] = now()
+        try:
+            write(root / 'drive-seen.json', clean(seen))
+        except Exception as exc:
+            failure(summary, 'state', exc)
+        state['last_attempt'] = now()
+        state['last_status'] = 'partial' if summary['failures'] else 'synced'
+        if not summary['failures']:
+            state['last_sync'] = state['last_attempt']
         try:
             write(root / 'drive.json', clean(state))
-            write(root / 'drive-seen.json', clean(seen))
         except Exception as exc:
             failure(summary, 'state', exc)
         print(json.dumps(clean(summary), ensure_ascii=False, separators=(',', ':')))
@@ -244,7 +297,11 @@ def main(argv=None):
     parser.add_argument('--dry-run', action='store_true', help='오늘 저장된 수집 결과로 JSON 계획만 출력; 쓰기/다운로드/업로드 없음')
     parser.add_argument('--budget', type=int, default=1800, help='전체 실행 제한(초), 기본 1800')
     parser.add_argument('--existing', action='store_true', help='오늘 정상 수집 결과 재사용')
+    parser.add_argument('--lectures', action='store_true', help='강의 자막/STT 변환 활성화 (기본 비활성)')
+    parser.add_argument('--lecture-limit', type=int, help='이번 실행에서 변환할 최대 강의 수')
     args = parser.parse_args(argv)
+    if args.lecture_limit is not None and args.lecture_limit < 0:
+        parser.error('--lecture-limit must be nonnegative')
     if args.budget <= 0:
         parser.error('--budget은 양수여야 합니다')
     os.umask(0o077)
