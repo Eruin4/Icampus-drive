@@ -1,5 +1,2 @@
 playwright==1.62.0
-requests
-python-dotenv
-openai
-PyYAML
+PyYAML==6.0.3
