@@ -100,6 +100,92 @@ def save_collection(root, items):
     icampus.write(root / 'last-collected.json', collection(items))
 
 
+def assignment_record(**changes):
+    return icampus.item_record(7, 'assignment', {
+        'id': 11, 'name': '과제 안내', 'description': '<p>Submit your solution.</p>',
+        'created_at': '2026-10-01T00:00:00Z', 'due_at': '2026-11-10T14:59:00Z',
+        'unlock_at': '2026-11-01T00:00:00Z', 'lock_at': '2026-11-11T14:59:00Z',
+        'submission_types': ['online_upload'], 'submission': {'workflow_state': 'submitted'},
+        'html_url': 'https://canvas.skku.edu/courses/7/assignments/11', **changes})
+
+
+def test_assignment_only_course_preserves_instructions_and_deadlines():
+    assignment = assignment_record()
+    exports = nb_notices.plan_notices(collection([assignment, assignment]))
+    assert len(exports) == 1
+    export = exports[0]
+    assert export['filename'] == '운영체제 - 과제 안내 [assignment-11].md'
+    assert export['drive_destination'] == 'muse:SERVER-MIRROR/icampus/운영체제/'
+    for text in ('Type: Assignment', 'Submit your solution.', 'Due: 2026-11-10T14:59:00Z',
+                 'Available from: 2026-11-01T00:00:00Z', 'Submission closes: 2026-11-11T14:59:00Z',
+                 'Submission status: submitted', 'Submission types: online_upload', assignment['url']):
+        assert text in export['content']
+
+
+def test_assignment_without_deadline_or_description_still_exports():
+    export, = nb_notices.plan_notices(collection([assignment_record(due_at=None, description=None)]))
+    assert 'Due: No due date provided' in export['content']
+    assert '(No body text)' in export['content']
+
+
+def test_assignment_and_announcement_with_same_title_and_id_stay_separate(notice):
+    data = collection([{**notice, 'title': '과제 안내'}, assignment_record()])
+    exports = nb_notices.plan_notices(data)
+    assert {row['filename'] for row in exports} == {
+        '운영체제 - 과제 안내 [11].md', '운영체제 - 과제 안내 [assignment-11].md'}
+    assert exports == nb_notices.plan_notices(collection(list(reversed(data['items']))))
+
+
+def test_assignment_sync_retries_and_renames_without_touching_announcement(drive_run, notice, monkeypatch, capsys):
+    root, calls = drive_run
+    announcement = {**notice, 'title': '과제 안내'}
+    save_collection(root, [announcement, assignment_record()])
+    assert nb_sync.main(['--existing']) == 0
+    assert json.loads(capsys.readouterr().out)['notices_uploaded'] == 2
+    original_notice = icampus.load(root / 'drive.json')['notice_uploads']['7:11']
+    real_upload = nb_sync.upload_file
+
+    def fail_assignment(cid, path, *args, **kwargs):
+        if '[assignment-' in path.name:
+            raise nb_drive.DriveError('test failure')
+        return real_upload(cid, path, *args, **kwargs)
+
+    save_collection(root, [announcement, assignment_record(name='Revised homework',
+                    description='<p>New instructions</p>', due_at='2026-11-12T14:59:00Z')])
+    monkeypatch.setattr(nb_sync, 'upload_file', fail_assignment)
+    assert nb_sync.main(['--existing']) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['failures'] == [{'stage': 'notice_upload', 'reason': 'test failure', 'key': '7:assignment-11'}]
+    assert [c[0][1] for c in calls].count('moveto') == 1
+    monkeypatch.setattr(nb_sync, 'upload_file', real_upload)
+    assert nb_sync.main(['--existing']) == 0
+    assert json.loads(capsys.readouterr().out)['notices_uploaded'] == 2
+    state = icampus.load(root / 'drive.json')['notice_uploads']
+    assert set(state) == {'7:11', '7:assignment:11'}
+    assert state['7:11']['drive_path'] == original_notice['drive_path']
+    assert state['7:assignment:11']['drive_path'].endswith('Revised homework [assignment-11].md')
+    assert [c[0][1] for c in calls].count('moveto') == 1
+    assignment_copies = [c for c in calls if c[1] and 'Type: Assignment' in c[1]]
+    assert 'New instructions' in assignment_copies[-1][1]
+    assert 'Due: 2026-11-12T14:59:00Z' in assignment_copies[-1][1]
+
+
+def test_assignment_only_dry_run_is_read_only(drive_run, monkeypatch, capsys):
+    root, calls = drive_run
+    save_collection(root, [assignment_record()])
+    before = {str(p): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    forbidden = Mock(side_effect=AssertionError('dry-run must be read-only'))
+    for name in ('write', 'write_notices', 'upload_file', 'move_file', 'require_rclone', 'authenticated'):
+        monkeypatch.setattr(nb_sync, name, forbidden)
+    assert nb_sync.main(['--dry-run']) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert len(plan['notice_files']) == 1
+    assert plan['notice_files'][0]['kind'] == 'assignment'
+    assert {str(p): p.read_bytes() for p in root.rglob('*') if p.is_file()} == before
+    assert calls == []
+    forbidden.assert_not_called()
+
+
 def test_sync_real_uploader_rechecks_individual_notice_edits(drive_run, notice, monkeypatch, capsys):
     root, calls = drive_run
     judgment = Mock(side_effect=AssertionError('unexpected judgment'))
