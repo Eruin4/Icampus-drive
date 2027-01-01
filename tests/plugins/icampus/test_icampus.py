@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 from plugins.icampus.icampus import Client, CollectionError, TZ, clean, compare, current_courses, module_records, write
+from plugins.icampus.runtime import LAUNCHER
 
 class ICampusTests(unittest.TestCase):
     def test_current_regular_only_and_future_excluded(self):
@@ -61,7 +62,7 @@ class ICampusTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with open(Path(d)/'run.lock','w') as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                r=subprocess.run([sys.executable,'-m','plugins.icampus.icampus','--root',d],capture_output=True,text=True,timeout=10)
+                r=subprocess.run([str(LAUNCHER),'-m','plugins.icampus.icampus','--root',d],capture_output=True,text=True,timeout=10)
                 self.assertEqual(r.returncode,0);self.assertIn('already running',r.stdout)
                 self.assertFalse((Path(d)/'session.json').exists())
     def test_failed_run_preserves_last_good_files(self):
